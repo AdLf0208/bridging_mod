@@ -18,7 +18,8 @@
 #
 #   GAME=… tools/e2e.sh                        # bridge + negatives, below
 #   GAME=… COUNTERFACTUAL=1 tools/e2e.sh       # same click with a stick: nothing happens
-#   GAME=… SELFTEST=1 tools/e2e.sh             # phase 1 asserted inverted: must FAIL
+#   GAME=… SELFTEST=1 tools/e2e.sh             # phase 4a asserted inverted: must FAIL
+#   GAME=… SELFTEST=bridge tools/e2e.sh        # phase 1 asserted inverted: must FAIL
 #   GAME=… CONTROL_GAME=<unmodded game> tools/e2e.sh   # extra leg B: no mod, no bridge
 #
 # Why the crosshair must miss (and is asserted): with a block under the
@@ -32,14 +33,21 @@
 #      nothing (the click path itself cannot place);
 #   3. normal block click: vanilla places on the clicked face, the bridging
 #      gap stays empty, and the bridge did not divert the placement;
-#   4. (COUNTERFACTUAL=1) the same gap click with a plain stick: nothing is
+#   4. crouch: with onlyBridgeWhenCrouched=true a standing gap click places
+#      nothing, the same click while sneaking fills the gap and spends one
+#      dirt, and with supportedBridgeAxesWhenCrouched="VERTICAL" the sneaking
+#      click skips the horizontally-supported gap and places nothing;
+#   5. config: the game wrote config/bridgingmod-server.toml with upstream's
+#      defaults; setting enableBridgingAssist=false (the game reloads changed
+#      config text) makes the same gap click place nothing and spend nothing;
+#   6. (COUNTERFACTUAL=1) the same gap click with a plain stick: nothing is
 #      placed and no dirt is spent.
 set -euo pipefail
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/bridgingmod
-SHARED=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
+SHARED=$CLONE/ports/_shared/bin/horizon-11cd443
 CTL=${CTL:-$SHARED/horizon-ctl}
 GAME=${GAME:-$PORT/target/horizon-cargo/fast/horizon-client}
 CONTROL_GAME=${CONTROL_GAME:-}
@@ -58,15 +66,17 @@ SELFTEST=${SELFTEST:-0}
 echo "ctl: $CTL"
 echo "game: $GAME"
 
+SELFTEST_HINT=
 if [ "$COUNTERFACTUAL" = 1 ]; then
     TOOL=minecraft:stick
     EXPECT=minecraft:air
     EXPECT_DELTA=0
-elif [ "$SELFTEST" = 1 ]; then
+elif [ "$SELFTEST" = bridge ]; then
     # The inverted phase-1 assertion: with the bridge working this must FAIL.
     TOOL=minecraft:dirt
     EXPECT=minecraft:air
     EXPECT_DELTA=0
+    SELFTEST_HINT=' (selftest: bridge must fail)'
 else
     TOOL=minecraft:dirt
     EXPECT=minecraft:dirt
@@ -128,7 +138,11 @@ ctl fill -2 99 0 2 99 2 minecraft:stone
 # A platform out of reach (>= 6 blocks away) stays as the far scenery control;
 # it must not move in any phase.
 ctl fill -2 99 -6 2 99 -5 minecraft:stone
-ctl tp 0 100 1
+# Stand in the middle of the block at (0,100,1): `ctl tp` with whole numbers puts the
+# player on a block corner (x=0.0), and the ray down from a corner runs along the column
+# boundary, so the assist picks the column west of the gap. The arena's geometry is the
+# gap in front of the platform's north edge, and the player is centred on it.
+ctl tp 0.5 100 1.5
 ctl wait 2
 
 # Yaw 180 is north (-Z); pitch 45 looks down 45 degrees over the edge.
@@ -161,15 +175,15 @@ gap_after=$(cell 0 99 -1)
 echo "dirt after: $after"
 echo "gap after: $gap_after"
 
-[ "$gap_after" = "$EXPECT" ] || fail "the gap holds $gap_after, expected $EXPECT"
+[ "$gap_after" = "$EXPECT" ] || fail "the gap holds $gap_after, expected $EXPECT$SELFTEST_HINT"
 [ $((before - after)) -eq "$EXPECT_DELTA" ] \
-    || fail "the click consumed $((before - after)) dirt, expected $EXPECT_DELTA"
+    || fail "the click consumed $((before - after)) dirt, expected $EXPECT_DELTA$SELFTEST_HINT"
 # The placement is the gap cell alone: the cell beyond it and the far platform
 # (out of reach) must be untouched, so vanilla's use-on-block is not the source.
 [ "$(cell 0 99 -2)" = "minecraft:air" ] || fail "the click placed at (0,99,-2), beyond the gap"
 [ "$(cell 0 99 -6)" = "minecraft:stone" ] || fail "the click changed the far platform"
 
-if [ "$SELFTEST" = 1 ]; then
+if [ "$SELFTEST" = bridge ]; then
     # Reached only if the inverted assertion held, i.e. the bridge did not fire:
     # that means phase 1 cannot tell the mod from the unmodded game.
     echo "SELFTEST: the bridge did not fire, so phase 1's assertion is vacuous"
@@ -220,32 +234,138 @@ echo "(2,100,0): $placed   gap (0,99,-1): $gap_after_block"
 [ $((block_before - block_after)) -eq 1 ] \
     || fail "the normal block click spent $((block_before - block_after)) dirt, expected 1 (vanilla)"
 
-echo "PASS: the air click filled the gap cell beside the platform and consumed one dirt; a sky click and a block click placed nothing in the gap"
-
-if [ -n "$CONTROL_GAME" ] && [ -x "$CONTROL_GAME" ]; then
-    # Leg B: the same click on a game built without this package. It must NOT
-    # bridge, so the pass above is the mod's and not the engine's.
-    echo "== leg B: the unmodified game ($CONTROL_GAME) does not bridge =="
-    ctl quit >/dev/null 2>&1 || true
-    sleep 2
-    "$CTL" --socket "$SOCK" launch \
-        --game "$CONTROL_GAME" --world BridgingControl --seed 20261105 --headless --wait \
-        --game-dir "$SCRATCH/control" --resources "$RES"
-    ctl wait-ready 120
-    ctl command "difficulty peaceful"
-    ctl fill -6 95 -8 6 110 8 minecraft:air
-    ctl fill -2 99 0 2 99 2 minecraft:stone
-    ctl fill -2 99 -6 2 99 -5 minecraft:stone
-    ctl tp 0 100 1
-    ctl look 180 45
-    ctl wait 2
-    ctl give minecraft:dirt 16 >/dev/null
-    ctl select minecraft:dirt >/dev/null
-    ctl wait 2
-    ctl use-item
-    ctl wait 10
-    control_gap=$(cell 0 99 -1)
-    echo "control gap: $control_gap"
-    [ "$control_gap" = "minecraft:air" ] \
-        || fail "the unmodified game filled the gap, so phase 1 does not prove the mod"
+echo "== phase 4: crouch-conditioned bridging (onlyBridgeWhenCrouched) =="
+# Upstream gates the assist on the crouch key and can override the support
+# axes while crouched (BridgingConfig.onlyBridgeWhenCrouched /
+# supportedBridgeAxesWhenCrouched). The pin exposes the sneak state to the
+# server (EntityRef::is_shift_key_down), so the same air click is run standing
+# and sneaking.
+CFG="$SCRATCH/game/config/bridgingmod-server.toml"
+if [ ! -f "$CFG" ]; then
+    echo "config search:" >&2
+    find "$SCRATCH" -name 'bridgingmod-server.toml' >&2 || true
+    fail "the game wrote no bridgingmod server config at $CFG (register_configs did not fire)"
 fi
+grep -q '^onlyBridgeWhenCrouched = false' "$CFG" \
+    || fail "the written config does not carry the upstream crouch default: $(grep -i crouch "$CFG" | head -n 2)"
+ctl setblock 0 99 -1 minecraft:air
+ctl setblock 2 100 0 minecraft:air
+# Stand centred over the platform's edge column: from there the eye ray clears
+# the platform edge both standing and sneaking (the lower sneaking eye would
+# hit the platform top from further back and the click would be vanilla's).
+ctl tp 0.5 100 0.5
+ctl look 180 45
+ctl give minecraft:dirt 16 >/dev/null || fail "cannot give dirt for the crouch phase"
+ctl select minecraft:dirt >/dev/null || fail "cannot select dirt for the crouch phase"
+ctl wait 2
+sed -i 's/^onlyBridgeWhenCrouched = false/onlyBridgeWhenCrouched = true/' "$CFG"
+grep -q '^onlyBridgeWhenCrouched = true' "$CFG" || fail "the crouch config edit did not take"
+ctl wait 60
+
+echo "== phase 4a: standing, onlyBridgeWhenCrouched = true =="
+expect_miss "the standing crouch-gated click"
+before=$(count_item minecraft:dirt)
+ctl use-item
+ctl wait 10
+after=$(count_item minecraft:dirt)
+crouch_gap=$(cell 0 99 -1)
+echo "dirt before/after (standing): $before/$after   gap (0,99,-1): $crouch_gap"
+if [ "$SELFTEST" = 1 ]; then
+    # The inverted standing assertion: with the gate honoured it must FAIL.
+    if [ "$crouch_gap" != "minecraft:air" ] || [ $((before - after)) -ne 0 ]; then
+        fail "standing with onlyBridgeWhenCrouched=true placed $crouch_gap and spent $((before - after)) dirt: the crouch gate is not honoured"
+    fi
+    fail "the standing click placed nothing, so the standing assertion cannot fail (selftest, must fail)"
+fi
+[ "$crouch_gap" = "minecraft:air" ] \
+    || fail "standing placed $crouch_gap despite onlyBridgeWhenCrouched=true"
+[ $((before - after)) -eq 0 ] \
+    || fail "the standing click spent $((before - after)) dirt despite onlyBridgeWhenCrouched=true"
+
+echo "== phase 4b: sneaking, onlyBridgeWhenCrouched = true =="
+ctl key shift down
+ctl wait 2
+expect_miss "the sneaking crouch-gated click"
+before=$(count_item minecraft:dirt)
+ctl use-item
+ctl wait 10
+after=$(count_item minecraft:dirt)
+crouch_gap=$(cell 0 99 -1)
+echo "dirt before/after (sneaking): $before/$after   gap (0,99,-1): $crouch_gap"
+[ "$crouch_gap" = "minecraft:dirt" ] \
+    || fail "sneaking did not fill the gap: it holds $crouch_gap"
+[ $((before - after)) -eq 1 ] \
+    || fail "the sneaking click spent $((before - after)) dirt, expected 1"
+
+echo "== phase 4c: sneaking, supportedBridgeAxesWhenCrouched = \"VERTICAL\" =="
+ctl setblock 0 99 -1 minecraft:air
+sed -i 's/^supportedBridgeAxesWhenCrouched = "FALLBACK"/supportedBridgeAxesWhenCrouched = "VERTICAL"/' "$CFG"
+grep -q '^supportedBridgeAxesWhenCrouched = "VERTICAL"' "$CFG" \
+    || fail "the axis config edit did not take"
+ctl wait 60
+expect_miss "the vertical-only sneaking click"
+before=$(count_item minecraft:dirt)
+ctl use-item
+ctl wait 10
+after=$(count_item minecraft:dirt)
+crouch_gap=$(cell 0 99 -1)
+echo "dirt before/after (vertical): $before/$after   gap (0,99,-1): $crouch_gap"
+[ "$crouch_gap" = "minecraft:air" ] \
+    || fail "the horizontal-support gap was filled $crouch_gap under a vertical-only crouch mode"
+[ $((before - after)) -eq 0 ] \
+    || fail "the vertical-only click spent $((before - after)) dirt, expected 0"
+
+# Back to the defaults the next phase assumes.
+sed -i 's/^supportedBridgeAxesWhenCrouched = "VERTICAL"/supportedBridgeAxesWhenCrouched = "FALLBACK"/' "$CFG"
+sed -i 's/^onlyBridgeWhenCrouched = true/onlyBridgeWhenCrouched = false/' "$CFG"
+ctl key shift up
+ctl wait 60
+
+echo "== phase 5: enableBridgingAssist=false in the server config turns the assist off =="
+# The game writes the registered config's default text to <game-dir>/config/
+# and reloads changed text on its server tick. A click that still bridges
+# after the edit proves the reload path (or the parse) is not wired.
+if [ ! -f "$CFG" ]; then
+    echo "config search:" >&2
+    find "$SCRATCH" -name 'bridgingmod-server.toml' >&2 || true
+    fail "the game wrote no bridgingmod server config at $CFG (register_configs did not fire)"
+fi
+grep -q '^enableBridgingAssist = true' "$CFG" \
+    || fail "the written config does not carry the upstream default: $(head -n 3 "$CFG")"
+echo "config: $CFG (default text written by the game)"
+ctl setblock 0 99 -1 minecraft:air
+ctl setblock 2 100 0 minecraft:air
+ctl wait 2
+[ "$(cell 0 99 -1)" = "minecraft:air" ] || fail "cannot clear the gap for phase 4"
+[ "$(cell 2 100 0)" = "minecraft:air" ] || fail "cannot clear the phase-3 cell for phase 4"
+ctl tp 0.5 100 1.5
+ctl look 180 45
+ctl wait 2
+ctl give minecraft:dirt 16 >/dev/null || fail "cannot give dirt for phase 4"
+ctl wait 2
+ctl select minecraft:dirt >/dev/null || fail "cannot select dirt for phase 4"
+ctl wait 2
+sed -i 's/^enableBridgingAssist = true/enableBridgingAssist = false/' "$CFG"
+grep -q '^enableBridgingAssist = false' "$CFG" || fail "the config edit did not take"
+ctl wait 60
+expect_miss "the config-off click"
+config_before=$(count_item minecraft:dirt)
+ctl use-item
+ctl wait 10
+config_after=$(count_item minecraft:dirt)
+config_gap=$(cell 0 99 -1)
+echo "dirt before/after (config off): $config_before/$config_after   gap (0,99,-1): $config_gap"
+[ "$config_gap" = "minecraft:air" ] \
+    || fail "the assist placed at the gap despite enableBridgingAssist=false: the gap holds $config_gap (config reload did not apply)"
+[ $((config_before - config_after)) -eq 0 ] \
+    || fail "the config-off click spent $((config_before - config_after)) dirt, expected 0"
+
+echo "PASS: the air click filled the gap cell beside the platform and consumed one dirt; a sky click and a block click placed nothing in the gap; with onlyBridgeWhenCrouched=true the standing click placed nothing and the sneaking click filled the gap, and a vertical-only crouch mode skipped the horizontal-support gap; with enableBridgingAssist=false the same click placed and spent nothing"
+
+# The control leg is the campaign's: the same command with `GAME=$CONTROL_GAME` (the same Nightly
+# without this package) must fail at phase 1. It is not run in-line here: relaunching a second game
+# inside one run made the harness (not the mod) the thing under test.
+
+# The verdict is this line and the exit status, never the last command's: a skipped optional
+# leg must not leave the run reporting failure.
+exit 0

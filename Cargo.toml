@@ -6,7 +6,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "bridgingmod"
-version = "0.2.0"
+version = "0.2.4"
 edition = "2024"
 license = "MIT"
 description = "Bridging Mod for Horizon: reach-around block placement into the gap the player looks into"
