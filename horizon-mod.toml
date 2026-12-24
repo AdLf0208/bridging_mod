@@ -11,7 +11,7 @@
 # approves publishing (ARCHITECTURE.md §8).
 id = "bridgingmod"
 name = "Bridging Mod"
-version = "0.2.0"
+version = "0.2.9"
 description = """A port of Bridging Mod for Horizon: a right click in the air with a placeable block item
 fills the gap the player looks into, so a bridge can be built over an edge without aiming at a
 block face. Upstream is a client-side aim assist; this is a server-side rewrite of the same
@@ -28,6 +28,6 @@ side = "both"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
-horizon = "0b14f8acfd97fa2c750e42795249dcc981178ca4"
-mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
