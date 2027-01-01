@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use mod_api::{
     self, Command, Config as ModConfig, ConfigFile, ConfigKind, ConfigLoadingEvent,
-    ConfigReloadingEvent, EntityPlaceEvent, Flow, Hooks, Host, HostSide, RegisterCommandsEvent,
-    RegisterConfigsEvent, RightClickItemEvent, RunModCommandEvent, ServerHost, Text,
+    ConfigReloadingEvent, EntityPlaceEvent, Flow, Hooks, Host, HostSide, InteractionResult,
+    RegisterCommandsEvent, RegisterConfigsEvent, RightClickItemEvent, RunModCommandEvent,
+    ServerHost, Text,
 };
 
 pub mod runtime;
@@ -74,11 +75,13 @@ impl Hooks for Mod {
         event.commands.push(Command::new("bridgingmod last"));
         event.commands.push(Command::new("bridgingmod payload"));
         event.commands.push(Command::new("bridgingmod probe"));
+        // These two look at any position: not for everybody on a server.
         event
             .commands
-            .push(Command::new("bridgingmod state <pos:block_pos>"));
-        event.commands.push(Command::new(
+            .push(Command::op("bridgingmod state <pos:block_pos>", 2));
+        event.commands.push(Command::op(
             "bridgingmod cansurvive <pos:block_pos> <state:text>",
+            2,
         ));
     }
 
@@ -107,12 +110,19 @@ impl Hooks for Mod {
     /// with `SuccessServer` (the server swings the hand); anything it cannot bridge lets the
     /// click continue, so vanilla's own use runs unchanged.
     fn right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent<'_>) -> Flow {
-        // The hook runs on both logical sides; only the server owns the world and the inventory,
-        // and a client answer would predict a placement the server decides.
-        let HostSide::Server(host) = host else {
-            return Flow::Continue;
-        };
+        // The hook runs on both logical sides; only the server owns the world and the inventory.
+        // The client predicts nothing, but ends the click where the server will.
         let config = self.config();
+        let host = match host {
+            HostSide::Server(host) => host,
+            HostSide::Client(host) => {
+                if !support::will_bridge(&*host, event.click, &config) {
+                    return Flow::Continue;
+                }
+                *event.cancellation_result = InteractionResult::Consume;
+                return Flow::Cancel;
+            }
+        };
         let Some(result) = support::on_right_click(host, event.click, &config) else {
             return Flow::Continue;
         };

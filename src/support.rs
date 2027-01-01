@@ -616,11 +616,6 @@ fn block_entity_data(stack: &ItemStack) -> Option<&Tag> {
         .and_then(|patch| patch.as_nbt().get(&BLOCK_ENTITY_DATA.into()))
 }
 
-/// Vanilla's `server.properties` default for `spawn-protection`, and the permission level that
-/// bypasses it (`Commands.LEVEL_ADMINS`).
-const VANILLA_SPAWN_PROTECTION: i32 = 16;
-const LEVEL_ADMINS: u8 = 2;
-
 /// What the game answers about this player's right to place the assisted block at a
 /// destination: the gate vanilla's `ServerLevel.mayInteract` and `Level.isUnobstructed`
 /// apply to the player's own `BlockItem.place`. The state's survival and the
@@ -629,55 +624,14 @@ const LEVEL_ADMINS: u8 = 2;
 struct EditRights {
     may_build: bool,
     may_use_at: bool,
-    /// The level's world border as `[min_x, min_z, max_x, max_z]`, checked per destination.
-    border: Option<[f64; 4]>,
-    dedicated: bool,
-    op: bool,
-    spawn_protection: i32,
-    spawn: Option<[i32; 3]>,
-    in_overworld: bool,
+    /// The world border and a dedicated server's spawn protection (`ServerLevel.mayInteract`).
+    may_interact: bool,
 }
 
-/// Whether the assist may place at `pos`: build permission, the adventure predicate,
-/// the world border and a dedicated server's spawn protection.
-fn may_edit(pos: [i32; 3], rights: &EditRights) -> bool {
-    rights.may_build
-        && rights.may_use_at
-        && inside_border(pos, rights.border)
-        && !spawn_protected(pos, rights)
-}
-
-/// `WorldBorder.isWithinBounds`: the block's own x/z against the border's edges.
-fn inside_border(pos: [i32; 3], border: Option<[f64; 4]>) -> bool {
-    let Some([min_x, min_z, max_x, max_z]) = border else {
-        return true;
-    };
-    let x = f64::from(pos[0]);
-    let z = f64::from(pos[2]);
-    x >= min_x && x <= max_x && z >= min_z && z <= max_z
-}
-
-/// `DedicatedServer.isSpawnProtected`: a non-operator inside a positive `spawn-protection`
-/// radius of the Overworld's shared spawn.
-fn spawn_protected(pos: [i32; 3], rights: &EditRights) -> bool {
-    if !rights.dedicated || rights.op || rights.spawn_protection <= 0 || !rights.in_overworld {
-        return false;
-    }
-    let Some(spawn) = rights.spawn else {
-        return false;
-    };
-    let radius = rights.spawn_protection.max(1);
-    (pos[0] - spawn[0]).abs() <= radius && (pos[2] - spawn[2]).abs() <= radius
-}
-
-/// `server.properties`'s `spawn-protection`, or vanilla's default when it carries no number.
-fn spawn_protection_from(properties: &str) -> i32 {
-    properties
-        .lines()
-        .filter_map(|line| line.trim().split_once('='))
-        .find(|(key, _)| key.trim() == "spawn-protection")
-        .and_then(|(_, value)| value.trim().parse::<i32>().ok())
-        .unwrap_or(VANILLA_SPAWN_PROTECTION)
+/// Whether the assist may place: build permission, the adventure predicate, the world border and
+/// spawn protection.
+const fn may_edit(rights: &EditRights) -> bool {
+    rights.may_build && rights.may_use_at && rights.may_interact
 }
 
 /// Whether a stack's `minecraft:block_entity_data` may be applied to the placed block:
@@ -692,46 +646,17 @@ const fn block_entity_data_allowed(can_use_game_master: bool) -> bool {
 /// Unreadable answers refuse, so a stale handle never places.
 fn edit_rights(
     host: &dyn ServerHost,
-    player: mod_api::PlayerRef,
-    level: LevelRef,
+    player: PlayerRef,
     stack: &ItemStack,
     face: BlockFace,
     pos: [i32; 3],
 ) -> EditRights {
-    let dedicated = host.dist() == mod_api::Dist::DedicatedServer;
-    let view: &dyn Host = host;
     EditRights {
-        may_build: player.may_build(view).unwrap_or(false),
+        may_build: player.may_build(host).unwrap_or(false),
         may_use_at: player
-            .may_use_item_at(view, pos, face, stack)
+            .may_use_item_at(host, pos, face, stack)
             .unwrap_or(false),
-        border: level.world_border(view),
-        dedicated,
-        op: player.permission_level(view).unwrap_or(0) >= LEVEL_ADMINS,
-        spawn_protection: if dedicated {
-            spawn_protection_radius(host)
-        } else {
-            0
-        },
-        spawn: level.respawn_data(view).map(|data| data.pos),
-        in_overworld: level
-            .dimension()
-            .id(view)
-            .is_some_and(|id| id == "minecraft:overworld"),
-    }
-}
-
-/// The server's `spawn-protection`, read beside the world directory.
-fn spawn_protection_radius(host: &dyn ServerHost) -> i32 {
-    let Some(root) = host
-        .world_dir()
-        .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf))
-    else {
-        return VANILLA_SPAWN_PROTECTION;
-    };
-    match std::fs::read_to_string(root.join("server.properties")) {
-        Ok(text) => spawn_protection_from(&text),
-        Err(_) => VANILLA_SPAWN_PROTECTION,
+        may_interact: player.may_interact(host, pos).unwrap_or(false),
     }
 }
 
@@ -897,18 +822,19 @@ pub fn record_placement(
     ));
 }
 
-/// A right click in the air: fill the gap the player looks into, if any.///
-/// `Some(SuccessServer)` claims the use (the server swings the hand); `None` lets vanilla's own
-/// item use run, so a click this mod cannot bridge behaves exactly as it would without it.
-pub fn on_right_click(
-    host: &mut dyn ServerHost,
-    click: &ItemClick<'_>,
-    config: &AssistConfig,
-) -> Option<InteractionResult> {
+/// What a click in the air would fill: the block held, the view and the gap. Both sides ask it.
+struct Target {
+    level: LevelRef,
+    block: BlockKey,
+    aim: Aim,
+    assist: Assist,
+}
+
+/// The gap a right click in the air fills, if any.
+fn target(host: &dyn Host, click: &ItemClick<'_>, config: &AssistConfig) -> Option<Target> {
     if !config.enabled {
         return None;
     }
-    let stack = click.stack;
     let player = host.player(click.player)?;
     if player.is_spectator(host) == Some(true) {
         return None;
@@ -920,6 +846,10 @@ pub fn on_right_click(
     // server as the player's semantic shift-key flag. A handle that cannot
     // answer counts as not crouched, so `onlyBridgeWhenCrouched` stays strict.
     if !may_bridge(config, aim.sneaking) {
+        return None;
+    }
+    let block = host.item_block(click.stack.item())?;
+    if config.skip_torches && host.block_states().name(block).is_ok_and(is_torch) {
         return None;
     }
     // Upstream bridges only when the crosshair misses: a click on a block is vanilla placement.
@@ -936,33 +866,57 @@ pub fn on_right_click(
     {
         return None;
     }
-    let block = host.item_block(stack.item())?;
-    if config.skip_torches && host.block_states().name(block).is_ok_and(is_torch) {
-        return None;
-    }
     let [min, max] = entity.bounding_box(host)?;
     let view = View {
         eye: aim.eye,
         look: aim.look,
         reach: aim.reach,
     };
-    let assist = {
-        let world = GameWorld {
-            host: &*host,
-            level,
-        };
-        // While crouched, upstream swaps the support-axis mode for this click.
-        let settings = Settings {
-            axis: effective_axis(config, aim.sneaking),
-            ..config.settings
-        };
-        assist_target(&world, &view, Aabb::new(min, max), &settings)
+    // While crouched, upstream swaps the support-axis mode for this click.
+    let settings = Settings {
+        axis: effective_axis(config, aim.sneaking),
+        ..config.settings
     };
-    // TEMPORARY diagnostic: what the assist saw, for `/bridgingmod last`.
-    let Some(assist) = assist else {
+    let assist = assist_target(
+        &GameWorld { host, level },
+        &view,
+        Aabb::new(min, max),
+        &settings,
+    );
+    if assist.is_none() {
         record("no target", &aim);
-        return None;
-    };
+    }
+    Some(Target {
+        level,
+        block,
+        aim,
+        assist: assist?,
+    })
+}
+
+/// Whether this click bridges, as the clicking client sees it. It ends the click there: without
+/// that the client went on to the off hand, so bridging also raised a shield or threw a pearl.
+pub fn will_bridge(host: &dyn Host, click: &ItemClick<'_>, config: &AssistConfig) -> bool {
+    target(host, click, config).is_some()
+}
+
+/// A right click in the air: fill the gap the player looks into, if any.
+///
+/// `Some(SuccessServer)` claims the use (the server swings the hand); `None` lets vanilla's own
+/// item use run, so a click this mod cannot bridge behaves exactly as it would without it.
+pub fn on_right_click(
+    host: &mut dyn ServerHost,
+    click: &ItemClick<'_>,
+    config: &AssistConfig,
+) -> Option<InteractionResult> {
+    let Target {
+        level,
+        block,
+        aim,
+        assist,
+    } = target(&*host, click, config)?;
+    let stack = click.stack;
+    let player = host.player(click.player)?;
     let pos = assist.pos;
     let context = assist_context(assist, stack, &aim);
     let Some(state) = placement_state(host, level, block, stack, Some(&context)) else {
@@ -978,8 +932,8 @@ pub fn on_right_click(
     // The rest of the player-placement gate, not just the item-use predicate the 0.1.0
     // check read: build permission, the world border and a dedicated server's spawn
     // protection. `may_use_item_at` is part of it.
-    let rights = edit_rights(host, player, level, stack, block_face(assist.face), pos);
-    if !may_edit(pos, &rights) {
+    let rights = edit_rights(host, player, stack, block_face(assist.face), pos);
+    if !may_edit(&rights) {
         record(&format!("refused: {rights:?} at {pos:?}"), &aim);
         return None;
     }
@@ -1112,63 +1066,37 @@ mod tests {
         assert!(block_entity_data_allowed(true), "an operator");
     }
 
-    fn rights() -> EditRights {
-        EditRights {
-            may_build: true,
-            may_use_at: true,
-            border: None,
-            dedicated: false,
-            op: false,
-            spawn_protection: 0,
-            spawn: Some([0, 64, 0]),
-            in_overworld: true,
-        }
-    }
-
     /// The second review finding: the assist ran the item-use check only for game mode and the
     /// adventure predicate, so it could place past the world border, inside a dedicated
     /// server's spawn protection, or inside an entity.
     #[test]
     fn the_assist_placement_passes_every_player_placement_check() {
-        assert!(may_edit([1000, 100, 1000], &rights()), "outside everything");
-
-        let mut spectator = rights();
-        spectator.may_build = false;
-        assert!(!may_edit([1000, 100, 1000], &spectator));
-        let mut adventure = rights();
-        adventure.may_use_at = false;
-        assert!(!may_edit([1000, 100, 1000], &adventure));
-
-        let mut bordered = rights();
-        bordered.border = Some([-100.0, -100.0, 100.0, 100.0]);
-        assert!(may_edit([0, 100, 0], &bordered));
-        assert!(may_edit([100, 100, 100], &bordered), "on the edge");
-        assert!(!may_edit([101, 100, 0], &bordered), "past x");
-        assert!(!may_edit([0, 100, -101], &bordered), "past z");
-
-        let mut server = rights();
-        server.dedicated = true;
-        server.spawn_protection = 16;
-        assert!(!may_edit([4, 100, 4], &server), "inside the radius");
-        assert!(may_edit([17, 100, 4], &server), "one block outside");
-        let mut op = server;
-        op.op = true;
-        assert!(may_edit([4, 100, 4], &op), "an operator is exempt");
-        let mut nether = server;
-        nether.in_overworld = false;
-        assert!(may_edit([4, 100, 4], &nether), "another dimension");
-        let mut integrated = server;
-        integrated.dedicated = false;
-        assert!(may_edit([4, 100, 4], &integrated), "an integrated server");
-
-        assert_eq!(
-            spawn_protection_from("spawn-protection=8\n"),
-            8,
-            "the server's own radius"
+        let all = EditRights {
+            may_build: true,
+            may_use_at: true,
+            may_interact: true,
+        };
+        assert!(may_edit(&all));
+        assert!(
+            !may_edit(&EditRights {
+                may_build: false,
+                ..all
+            }),
+            "a spectator"
         );
-        assert_eq!(
-            spawn_protection_from("max-players=2\n"),
-            VANILLA_SPAWN_PROTECTION
+        assert!(
+            !may_edit(&EditRights {
+                may_use_at: false,
+                ..all
+            }),
+            "adventure mode"
+        );
+        assert!(
+            !may_edit(&EditRights {
+                may_interact: false,
+                ..all
+            }),
+            "the border, spawn protection"
         );
     }
 
